@@ -26,11 +26,11 @@ import { STORES, STORE_NAMES } from '../../db/schema.js';
 import {
   activeDbName, deleteDatabase, setActiveDbName, stagingDbName,
 } from '../../db/db-slots.js';
-import { policyOf } from './sync-policy.js';
+import { policyOf, CATEGORY } from './sync-policy.js';
 import { LOG_STORE, OP } from './change-log.js';
 import { deviceId } from './device.js';
 import { PART_OF, edgeKey } from './merge-planner.js';
-import { CONFLICT, RESOLUTION, applicable, unresolved } from './conflicts.js';
+import { CONFLICT, RESOLUTION, applicable, unresolved, deleteEditOutcome } from './conflicts.js';
 
 /** دفعةُ كتابةٍ واحدة — نفسُ حجم `restore.js`. */
 const BATCH = 500;
@@ -113,6 +113,23 @@ function resolutionWrites(plan) {
         ? conflict.resolvedValue
         : conflict.remote.value;
       writes.push({ store, recordId, fields: { [field]: value } });
+      continue;
+    }
+
+    if (type === CONFLICT.DELETE_EDIT && conflict.extra?.editor) {
+      /*
+       * C1: النتيجةُ بالأدوار — النسخةُ المعدَّلة تبقى في الحالتين:
+       * نشطةً لـ«أبقِ المعدَّل»، وفي السلّة لـ«أبقِ الحذف» (حيث للنوع سلّة).
+       */
+      const out = deleteEditOutcome(conflict.extra, conflict.resolution);
+      // وسيطٌ وصل وصفُه من الجهاز الآخر بلا بايتاته: علامةٌ صريحة (بند ٣١)
+      if (out && policyOf(store)?.category === CATEGORY.BLOB_METADATA && !out.blob) {
+        out.blob = null;
+        out.thumbBlob = null;
+        out.blobPending = 1;
+      }
+      if (out) writes.push({ store, recordId, record: out });
+      else removes.push({ store, recordId, why: 'قرارُك: يُحذف (نوعٌ بلا سلّة)' });
       continue;
     }
 

@@ -38,7 +38,7 @@ import {
   CATEGORY, REFERENCES, UNIQUE_STORES, policyOf, syncable,
 } from './sync-policy.js';
 import { validateSyncPackage } from './sync-package.js';
-import { CONFLICT, makeConflict, side } from './conflicts.js';
+import { CONFLICT, makeConflict, side, deleteEditSides } from './conflicts.js';
 import { deviceId } from './device.js';
 
 /** نوعُ حافّةِ الشجرة — نفسُ ما يبنيه `organize-service`، ويحرسه اختبار. */
@@ -331,6 +331,11 @@ function planRecord(plan, change, localRow, div, policy) {
       label: `${store} · ${recordId}`,
       local: side({ value: localRow, rev: localRow.rev, note: 'عُدِّل هنا' }),
       remote: side({ value: null, device: remoteDevice, note: 'حُذف هناك' }),
+      extra: deleteEditSides({
+        deleteSide: 'remote', kind: 'remove',
+        deleter: { device: remoteDevice, record: change.payload ?? null, fields: [] },
+        editor: { device: null, record: localRow, fields: div.fields === null ? meaningfulFields(localRow) : div.fields },
+      }),
     }));
     return;
   }
@@ -342,12 +347,18 @@ function planRecord(plan, change, localRow, div, policy) {
   /* ---- صفٌّ لا وجودَ له هنا ---- */
   if (!localRow) {
     if (div?.ops.includes(OP.REMOVE)) {
+      const removed = [...div.entries].reverse().find((e) => e.op === OP.REMOVE)?.payload ?? null;
       plan.conflicts.push(makeConflict({
         type: CONFLICT.DELETE_EDIT,
         store, recordId,
         label: `${store} · ${recordId}`,
         local: side({ value: null, note: 'حُذف هنا' }),
         remote: side({ value: change.record, device: remoteDevice, rev: change.rev, note: 'عُدِّل هناك' }),
+        extra: deleteEditSides({
+          deleteSide: 'local', kind: 'remove',
+          deleter: { device: null, record: removed, fields: [] },
+          editor: { device: remoteDevice, record: change.record, fields: remoteFields },
+        }),
       }));
       return;
     }
@@ -382,6 +393,11 @@ function planRecord(plan, change, localRow, div, policy) {
       label: `${store} · ${recordId}`,
       local: side({ value: localRow, rev: localRow.rev, note: 'عُدِّل هنا' }),
       remote: side({ value: change.record, device: remoteDevice, rev: change.rev, note: 'نُقل للسلّة هناك' }),
+      extra: deleteEditSides({
+        deleteSide: 'remote', kind: 'trash',
+        deleter: { device: remoteDevice, record: change.record, fields: remoteFields },
+        editor: { device: null, record: localRow, fields: localFields },
+      }),
     }));
     return;
   }
@@ -392,6 +408,11 @@ function planRecord(plan, change, localRow, div, policy) {
       label: `${store} · ${recordId}`,
       local: side({ value: localRow, rev: localRow.rev, note: 'نُقل للسلّة هنا' }),
       remote: side({ value: change.record, device: remoteDevice, rev: change.rev, note: 'عُدِّل هناك' }),
+      extra: deleteEditSides({
+        deleteSide: 'local', kind: 'trash',
+        deleter: { device: null, record: localRow, fields: localFields },
+        editor: { device: remoteDevice, record: change.record, fields: remoteFields },
+      }),
     }));
     return;
   }
