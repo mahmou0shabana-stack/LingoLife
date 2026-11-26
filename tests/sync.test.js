@@ -520,6 +520,25 @@ describe('WS-G · السيناريو ٤ — حذفٌ مقابلَ تعديل (ب
     expect((await rowOn(TABLET, 'scripts', base.part2)).text).toBe('مرّة');
   });
 
+  it('S5 #13 · الحذفُ يصل قبل «الوضع» الذي تبعه عند مؤلِّفه (جزءٌ قبل جزء): يبقى محذوفًا، بلا سؤال', async () => {
+    const base = await twoDevices();
+    await cloneDevice(TABLET, LAPTOP);
+    await pair(TABLET, LAPTOP);
+    await pair(MOBILE, LAPTOP);
+    await on(MOBILE, () => updateScript(base.part2, { text: 'عدّلها الموبايل' }));
+    await sendTo(MOBILE, LAPTOP);
+    await on(LAPTOP, () => scripts.destroy(base.part2));
+    // اللابتوب يدفع للتابلت — وجزؤه الأوّل تغييراتُه هو وحده
+    const whole = await packageFrom(LAPTOP, TABLET);
+    const own = { ...whole, changes: whole.changes.filter((c) => c.originDevice === whole.sourceDeviceId), part: { last: false } };
+    await applyOn(TABLET, await planOn(TABLET, own));
+    // ثم وصل وضعُ الموبايل نفسُه
+    const plan = await planOn(TABLET, await packageFrom(MOBILE, TABLET));
+    expect(plan.conflicts).toHaveLength(0);
+    await applyOn(TABLET, plan);
+    expect(await rowOn(TABLET, 'scripts', base.part2)).toBeFalsy();
+  });
+
   it('٢٦ · حذفٌ مقابلَ سكون: الحذفُ يسري بلا سؤال (بند ١٨)', async () => {
     const base = await twoDevices();
     await on(MOBILE, () => scripts.trash(base.part2));

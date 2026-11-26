@@ -630,6 +630,7 @@ async function writeAcceptedLog(db, changes) {
       fields: change.fields ?? null,
       at: change.at ?? Date.now(),
       payload: change.op === OP.REMOVE ? (change.payload ?? null) : null,
+      ...(change.op === OP.REMOVE && change.cover ? { cover: change.cover } : {}),
     });
   }
   await done;
