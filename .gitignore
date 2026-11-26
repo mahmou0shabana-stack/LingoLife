@@ -52,3 +52,6 @@ lingolife-export-*.json
 # وصوت وهمي ونصوص مخترعة) ولا تحوي بايتًا واحدًا من بيانات حقيقية.
 # وجودها في git هو ما يثبت التوافق الخلفي — راجع docs/07 §7.9
 !tests/fixtures/*.llife
+
+# Locally built APKs (never committed)
+.apk-out/
