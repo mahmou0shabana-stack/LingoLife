@@ -163,3 +163,54 @@ export function summaryLine(plan) {
     `تعارضات محتاجة اختيارك: ${s.conflicts}`,
   ].filter(Boolean).join(' · ');
 }
+
+/* ------------------------------------------------------------------ *
+ * C1 — حذفٌ مقابلَ تعديل: النسختان بالدور، لا بالجهة
+ * ------------------------------------------------------------------ */
+
+/**
+ * يصف تعارضَ «حُذف هنا/عُدِّل هناك» بالأدوار: مَن حذف وكيف، ومَن عدّل،
+ * وما غيّره كلٌّ منهما. `device: null` = هذا الجهاز.
+ *
+ * ⚠️ **ونفسُ البنية في أندرويد** (`deleteEditSides` في `sync_engine.dart`):
+ *    القرارُ يُحسب من الأدوار، فيكتب الجهازان السجلَّ نفسَه أيًّا كان
+ *    مَن أجاب.
+ */
+export function deleteEditSides({ deleteSide, kind, deleter, editor }) {
+  return {
+    deleteSide,
+    deleteKind: kind,
+    deleter: { device: deleter.device ?? null, record: deleter.record ?? null, fields: [...(deleter.fields || [])] },
+    editor: { device: editor.device ?? null, record: editor.record ?? null, fields: [...(editor.fields || [])] },
+  };
+}
+
+/** حقولٌ هي القرارُ نفسُه أو دفترُ حساب — ليست محتوى. */
+const DECISION_FIELDS = new Set(['state', 'deletedAt', 'rev', 'updatedAt', 'dirty', 'id']);
+
+/**
+ * ما يكتبه قرارُ «حذف مقابل تعديل» — في التطبيقين سواء.
+ *
+ * ⚠️ **«أبقِ المعدَّل» تعني النسخةَ المعدَّلة فعلًا** — كما يحملها الجهازُ
+ *    الذي عدّلها، لا نسخةَ هذا الجهاز تلقائيًّا. وتُكمَل بما غيّره
+ *    الحاذفُ غيرَ الحذف ولم يلمسه المعدِّل.
+ * ⚠️ **و«أبقِ الحذف» لا تمحو المحتوى:** السجلُّ نفسُه يذهب للسلّة (قابلٌ
+ *    للاسترجاع، ووسائطُه وروابطه كما هي) حيث للنوع سلّة؛ ويُحذف فقط
+ *    نوعٌ لا سلّةَ له. `null` = احذف.
+ */
+export function deleteEditOutcome(extra, resolution, nowMs = Date.now()) {
+  const edited = extra?.editor?.record ?? null;
+  if (!edited) return null;
+  const deleted = extra?.deleter?.record ?? null;
+  const editorFields = new Set(extra.editor.fields || []);
+  const merged = { ...edited };
+  if (deleted) {
+    for (const f of extra.deleter.fields || []) {
+      if (DECISION_FIELDS.has(f) || editorFields.has(f) || !(f in deleted)) continue;
+      merged[f] = deleted[f];
+    }
+  }
+  if (resolution === RESOLUTION.KEEP_EDIT) return { ...merged, state: 'active', deletedAt: null };
+  if (!('state' in merged)) return null;
+  return { ...merged, state: 'trashed', deletedAt: deleted?.deletedAt ?? nowMs };
+}

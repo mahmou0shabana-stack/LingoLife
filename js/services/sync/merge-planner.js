@@ -38,7 +38,7 @@ import {
   CATEGORY, REFERENCES, UNIQUE_STORES, policyOf, syncable,
 } from './sync-policy.js';
 import { validateSyncPackage } from './sync-package.js';
-import { CONFLICT, makeConflict, side } from './conflicts.js';
+import { CONFLICT, makeConflict, side, deleteEditSides } from './conflicts.js';
 import { deviceId } from './device.js';
 
 /** نوعُ حافّةِ الشجرة — نفسُ ما يبنيه `organize-service`، ويحرسه اختبار. */
@@ -242,17 +242,28 @@ export async function planMerge(pkg) {
     for (const conflict of treeMoves.conflicts) plan.conflicts.push(conflict);
 
     /* ---------- ٣. المرورُ العامّ ---------- */
+    const covering = coveringRemoves(usable, logRows, sourceVector);
     for (const change of usable) {
       const policy = policyOf(change.store);
-      plan.acceptedChanges.push(logEntryOf(change));
+      plan.acceptedChanges.push(logEntryOf(change, sourceVector));
+      const stale = change.op !== OP.REMOVE
+        && staleBehindRemove(change, covering.get(`${change.store} ${change.recordId}`));
 
       if (change.store === 'relationships') {
+        if (stale && !relById.has(change.recordId)) {
+          plan.noops.push({ store: change.store, recordId: change.recordId, why: 'اتشال بعد النسخة دي — الجهاز اللي شاله كان شافها' });
+          continue;
+        }
         planRelationship(plan, change, { relByEdge, relById, divOf, treeMoves });
         continue;
       }
 
       /* eslint-disable-next-line no-await-in-loop -- صفٌّ بعد صفٍّ داخل معاملةٍ واحدة */
       const localRow = await req(tx.objectStore(change.store).get(change.recordId));
+      if (stale && !localRow) {
+        plan.noops.push({ store: change.store, recordId: change.recordId, why: 'اتشال بعد النسخة دي — الجهاز اللي شاله كان شافها' });
+        continue;
+      }
       planRecord(plan, change, localRow, divOf(change.store, change.recordId), policy);
     }
 
@@ -292,7 +303,44 @@ export async function planMerge(pkg) {
 }
 
 /** سطرُ سجلٍّ يُكتَب عند التطبيق — بمؤلِّفه الأصليّ لا بمؤلِّفنا. */
-function logEntryOf(change) {
+/**
+ * S5 #13 (مطابقٌ لأندرويد): الحذوفُ التي قد يكون «وضعٌ» أقدمَ منها — مقبولةٌ
+ * قبلُ (من السجلّ) أو في هذه الحزمة — ومع كلٍّ ما كان مُرسِلُها قد رآه
+ * (`cover`). أجزاءُ الدفعة تسافر مؤلِّفًا بعد مؤلِّف، فقد يصل الحذفُ قبل
+ * «الوضع» الذي تبعه عند مؤلِّفه؛ ولولا هذا لأعاد ذلك الوضعُ السجلَّ هنا وحدنا.
+ */
+function coveringRemoves(usable, logRows, sourceVector) {
+  const out = new Map();
+  const add = (r) => {
+    const key = `${r.store} ${r.recordId}`;
+    if (!out.has(key)) out.set(key, []);
+    out.get(key).push(r);
+  };
+  const puts = new Set();
+  for (const change of usable) {
+    if (change.op === OP.REMOVE) add({ ...change, cover: sourceVector });
+    else puts.add(`${change.store} ${change.recordId}`);
+  }
+  for (const row of logRows) {
+    if (row.op === OP.REMOVE && row.cover && puts.has(`${row.store} ${row.recordId}`)) add(row);
+  }
+  return out;
+}
+
+/**
+ * «وضعٌ» طبّقه مُرسِلُ الحذفِ قبلُ (مؤلِّفٌ آخر، داخل `cover`): تاريخٌ تبعه
+ * الحذف، لا تعديلٌ عليه. والجهازُ لا يطبّق وضعًا كهذا بعد حذفه هو إلا بقرار،
+ * والقرارُ تغييرُه هو اللاحق (نفسُ مؤلِّف الحذف، بلا `rev`) — فلا يسقط أبدًا.
+ * وحذفٌ بلا `cover` (إصداراتٌ أقدم) لا يقرّر شيئًا.
+ */
+function staleBehindRemove(change, removes) {
+  if (!removes || change.rev == null) return false;
+  return removes.some((r) => r.originDevice !== change.originDevice
+    && r.cover
+    && change.originSeq <= Number(r.cover[change.originDevice] ?? 0));
+}
+
+function logEntryOf(change, cover = null) {
   return {
     originDevice: change.originDevice,
     originSeq: change.originSeq,
@@ -304,6 +352,8 @@ function logEntryOf(change) {
     fields: change.fields ?? null,
     at: change.at ?? Date.now(),
     payload: change.op === OP.REMOVE ? (change.payload ?? null) : null,
+    /* S5 #13: محلّيٌّ لا يُرسَل — ما كان مُرسِلُ الحذفِ قد رآه */
+    ...(change.op === OP.REMOVE ? { cover } : {}),
   };
 }
 
@@ -331,6 +381,11 @@ function planRecord(plan, change, localRow, div, policy) {
       label: `${store} · ${recordId}`,
       local: side({ value: localRow, rev: localRow.rev, note: 'عُدِّل هنا' }),
       remote: side({ value: null, device: remoteDevice, note: 'حُذف هناك' }),
+      extra: deleteEditSides({
+        deleteSide: 'remote', kind: 'remove',
+        deleter: { device: remoteDevice, record: change.payload ?? null, fields: [] },
+        editor: { device: null, record: localRow, fields: div.fields === null ? meaningfulFields(localRow) : div.fields },
+      }),
     }));
     return;
   }
@@ -342,12 +397,18 @@ function planRecord(plan, change, localRow, div, policy) {
   /* ---- صفٌّ لا وجودَ له هنا ---- */
   if (!localRow) {
     if (div?.ops.includes(OP.REMOVE)) {
+      const removed = [...div.entries].reverse().find((e) => e.op === OP.REMOVE)?.payload ?? null;
       plan.conflicts.push(makeConflict({
         type: CONFLICT.DELETE_EDIT,
         store, recordId,
         label: `${store} · ${recordId}`,
         local: side({ value: null, note: 'حُذف هنا' }),
         remote: side({ value: change.record, device: remoteDevice, rev: change.rev, note: 'عُدِّل هناك' }),
+        extra: deleteEditSides({
+          deleteSide: 'local', kind: 'remove',
+          deleter: { device: null, record: removed, fields: [] },
+          editor: { device: remoteDevice, record: change.record, fields: remoteFields },
+        }),
       }));
       return;
     }
@@ -382,6 +443,11 @@ function planRecord(plan, change, localRow, div, policy) {
       label: `${store} · ${recordId}`,
       local: side({ value: localRow, rev: localRow.rev, note: 'عُدِّل هنا' }),
       remote: side({ value: change.record, device: remoteDevice, rev: change.rev, note: 'نُقل للسلّة هناك' }),
+      extra: deleteEditSides({
+        deleteSide: 'remote', kind: 'trash',
+        deleter: { device: remoteDevice, record: change.record, fields: remoteFields },
+        editor: { device: null, record: localRow, fields: localFields },
+      }),
     }));
     return;
   }
@@ -392,6 +458,11 @@ function planRecord(plan, change, localRow, div, policy) {
       label: `${store} · ${recordId}`,
       local: side({ value: localRow, rev: localRow.rev, note: 'نُقل للسلّة هنا' }),
       remote: side({ value: change.record, device: remoteDevice, rev: change.rev, note: 'عُدِّل هناك' }),
+      extra: deleteEditSides({
+        deleteSide: 'local', kind: 'trash',
+        deleter: { device: null, record: localRow, fields: localFields },
+        editor: { device: remoteDevice, record: change.record, fields: remoteFields },
+      }),
     }));
     return;
   }

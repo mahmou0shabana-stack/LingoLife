@@ -423,14 +423,17 @@ describe('WS-G · السيناريو ٤ — حذفٌ مقابلَ تعديل (ب
     expect(applicable(plan)).toBe(false);
   });
 
-  it('٢٤ · «سيبه محذوف» يُنهي الصفَّ', async () => {
+  it('٢٤ · «سيبه محذوف» يتركه في السلّة — بالنصّ المعدَّل، قابلًا للاسترجاع (C1)', async () => {
+    // C1 (قرار المالك): لا محتوى يضيع بصمت — «الحذف» المختار سلّةٌ لا محو.
     const base = await twoDevices();
     await on(TABLET, () => updateScript(base.part2, { text: 'معدَّل' }));
     await on(MOBILE, () => scripts.trash(base.part2));
     const plan = await planOn(TABLET, await packageFrom(MOBILE, TABLET));
     resolveConflict(plan, plan.conflicts[0].id, RESOLUTION.KEEP_DELETE);
     await applyOn(TABLET, plan);
-    expect(await rowOn(TABLET, 'scripts', base.part2)).toBe(undefined);
+    const row = await rowOn(TABLET, 'scripts', base.part2);
+    expect(row.state).toBe(STATE.TRASHED);
+    expect(row.text).toBe('معدَّل');
   });
 
   it('٢٥ · «سيب النسخة المعدَّلة» يُعيده حيًّا بنصِّه', async () => {
@@ -443,6 +446,97 @@ describe('WS-G · السيناريو ٤ — حذفٌ مقابلَ تعديل (ب
     const row = await rowOn(TABLET, 'scripts', base.part2);
     expect(row.state).toBe(STATE.ACTIVE);
     expect(row.text).toBe('نصٌّ نجا من الحذف');
+  });
+
+  it('C1 · «أبقِ المعدَّل» على الجهاز الذي حذف: النصُّ هو تعديلُ الجهاز الآخر، لا نسخةُ هذا الجهاز', async () => {
+    const base = await twoDevices();
+    await on(TABLET, () => updateScript(base.part2, { text: 'تعديلُ التابلت' }));
+    await on(MOBILE, () => scripts.trash(base.part2));
+    const plan = await planOn(MOBILE, await packageFrom(TABLET, MOBILE));
+    const c = plan.conflicts[0];
+    expect(c.type).toBe(CONFLICT.DELETE_EDIT);
+    expect(c.extra.deleteSide).toBe('local');
+    expect(c.extra.editor.device).toBe('DEV_TABLET');
+    expect(c.extra.editor.record.text).toBe('تعديلُ التابلت');
+    resolveConflict(plan, c.id, RESOLUTION.KEEP_EDIT);
+    await applyOn(MOBILE, plan);
+    const row = await rowOn(MOBILE, 'scripts', base.part2);
+    expect(row.state).toBe(STATE.ACTIVE);
+    expect(row.text).toBe('تعديلُ التابلت');
+  });
+
+  it('C1 · أيًّا كان الجهازُ الذي يجيب — النتيجةُ نفسُها، والجهازان يتّفقان', async () => {
+    for (const answer of [RESOLUTION.KEEP_EDIT, RESOLUTION.KEEP_DELETE]) {
+      const results = [];
+      for (const resolver of [TABLET, MOBILE]) {
+        const base = await twoDevices();
+        await on(TABLET, () => updateScript(base.part2, { text: 'تعديل', title: 'عنوانُ التابلت' }));
+        await on(MOBILE, () => scripts.trash(base.part2));
+        const other = resolver === TABLET ? MOBILE : TABLET;
+        const plan = await planOn(resolver, await packageFrom(other, resolver));
+        resolveConflict(plan, plan.conflicts[0].id, answer);
+        await applyOn(resolver, plan);
+        // the decision reaches the other device; it takes it without asking
+        const back = await sendTo(resolver, other);
+        expect(back.blocked).toHaveLength(0);
+        const a = await rowOn(TABLET, 'scripts', base.part2);
+        const b = await rowOn(MOBILE, 'scripts', base.part2);
+        expect([a.state, a.text, a.title]).toEqual([b.state, b.text, b.title]);
+        results.push([a.state, a.text, a.title]);
+      }
+      expect(results[0]).toEqual(results[1]);
+      expect(results[0][1]).toBe('تعديل');
+    }
+  });
+
+  it('C1 · حذفٌ نهائيٌّ مقابلَ تعديل: «أبقِ الحذف» يحفظ النسخةَ المعدَّلة في السلّة، و«أبقِ المعدَّل» يعيدها للجهاز الذي حذف', async () => {
+    for (const answer of [RESOLUTION.KEEP_DELETE, RESOLUTION.KEEP_EDIT]) {
+      const base = await twoDevices();
+      await on(TABLET, () => updateScript(base.part2, { text: 'نجا' }));
+      await on(MOBILE, () => scripts.destroy(base.part2));
+      const plan = await planOn(TABLET, await packageFrom(MOBILE, TABLET));
+      expect(plan.conflicts[0].extra.deleteKind).toBe('remove');
+      resolveConflict(plan, plan.conflicts[0].id, answer);
+      await applyOn(TABLET, plan);
+      await sendTo(TABLET, MOBILE);
+      for (const d of [TABLET, MOBILE]) {
+        const row = await rowOn(d, 'scripts', base.part2);
+        expect(row?.text).toBe('نجا');
+        expect(row?.state).toBe(answer === RESOLUTION.KEEP_EDIT ? STATE.ACTIVE : STATE.TRASHED);
+      }
+    }
+  });
+
+  it('C1 · تسليمٌ مكرَّر بعد القرار لا يعيد السؤال ولا يغيّر شيئًا', async () => {
+    const base = await twoDevices();
+    await on(TABLET, () => updateScript(base.part2, { text: 'مرّة' }));
+    await on(MOBILE, () => scripts.trash(base.part2));
+    const pkg = await packageFrom(MOBILE, TABLET);
+    const plan = await planOn(TABLET, pkg);
+    resolveConflict(plan, plan.conflicts[0].id, RESOLUTION.KEEP_EDIT);
+    await applyOn(TABLET, plan);
+    const again = await planOn(TABLET, pkg);
+    expect(again.conflicts).toHaveLength(0);
+    expect((await rowOn(TABLET, 'scripts', base.part2)).text).toBe('مرّة');
+  });
+
+  it('S5 #13 · الحذفُ يصل قبل «الوضع» الذي تبعه عند مؤلِّفه (جزءٌ قبل جزء): يبقى محذوفًا، بلا سؤال', async () => {
+    const base = await twoDevices();
+    await cloneDevice(TABLET, LAPTOP);
+    await pair(TABLET, LAPTOP);
+    await pair(MOBILE, LAPTOP);
+    await on(MOBILE, () => updateScript(base.part2, { text: 'عدّلها الموبايل' }));
+    await sendTo(MOBILE, LAPTOP);
+    await on(LAPTOP, () => scripts.destroy(base.part2));
+    // اللابتوب يدفع للتابلت — وجزؤه الأوّل تغييراتُه هو وحده
+    const whole = await packageFrom(LAPTOP, TABLET);
+    const own = { ...whole, changes: whole.changes.filter((c) => c.originDevice === whole.sourceDeviceId), part: { last: false } };
+    await applyOn(TABLET, await planOn(TABLET, own));
+    // ثم وصل وضعُ الموبايل نفسُه
+    const plan = await planOn(TABLET, await packageFrom(MOBILE, TABLET));
+    expect(plan.conflicts).toHaveLength(0);
+    await applyOn(TABLET, plan);
+    expect(await rowOn(TABLET, 'scripts', base.part2)).toBeFalsy();
   });
 
   it('٢٦ · حذفٌ مقابلَ سكون: الحذفُ يسري بلا سؤال (بند ١٨)', async () => {
